@@ -86,3 +86,75 @@ func TestBrowsePlainTimeFormat(t *testing.T) {
 		})
 	}
 }
+
+func TestBrowseVaryCookie(t *testing.T) {
+	root := t.TempDir()
+	modTime := time.Date(2024, time.January, 2, 3, 4, 5, 0, time.UTC)
+	for name, size := range map[string]int{"a-small.txt": 1, "b-big.txt": 100} {
+		filename := filepath.Join(root, name)
+		if err := os.WriteFile(filename, make([]byte, size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(filename, modTime, modTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fsrv := FileServer{Root: root, Browse: &Browse{}}
+	ctx, _ := caddy.NewContext(caddy.Context{Context: context.Background()})
+	if err := fsrv.Provision(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	serve := func(t *testing.T, cookies []*http.Cookie, ifModifiedSince string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+		req.Header.Set("Accept", "text/plain")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		if ifModifiedSince != "" {
+			req.Header.Set("If-Modified-Since", ifModifiedSince)
+		}
+		originalReq := *req
+		reqCtx := context.WithValue(req.Context(), caddy.ReplacerCtxKey, caddy.NewReplacer())
+		reqCtx = context.WithValue(reqCtx, caddyhttp.OriginalRequestCtxKey, originalReq)
+		req = req.WithContext(reqCtx)
+		w := httptest.NewRecorder()
+		if err := fsrv.ServeHTTP(w, req, nil); err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	varyHasCookie := func(h http.Header) bool {
+		for _, v := range h.Values("Vary") {
+			for _, field := range strings.Split(v, ",") {
+				if strings.EqualFold(strings.TrimSpace(field), "Cookie") {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// the same URL gives a different listing depending on the cookies
+	plain := serve(t, nil, "")
+	bySize := serve(t, []*http.Cookie{{Name: "sort", Value: "size"}, {Name: "order", Value: "desc"}}, "")
+	if plain.Body.String() == bySize.Body.String() {
+		t.Fatal("expected the sort cookies to change the listing")
+	}
+	for name, w := range map[string]*httptest.ResponseRecorder{"no cookies": plain, "sort cookies": bySize} {
+		if !varyHasCookie(w.Header()) {
+			t.Errorf("%s: Vary = %q, want it to include Cookie", name, w.Header().Values("Vary"))
+		}
+	}
+
+	// a 304 must carry the Vary a 200 would have sent (RFC 9110 15.4.5)
+	notModified := serve(t, nil, plain.Header().Get("Last-Modified"))
+	if notModified.Code != http.StatusNotModified {
+		t.Fatalf("status = %d, want %d", notModified.Code, http.StatusNotModified)
+	}
+	if !varyHasCookie(notModified.Header()) {
+		t.Errorf("304: Vary = %q, want it to include Cookie", notModified.Header().Values("Vary"))
+	}
+}

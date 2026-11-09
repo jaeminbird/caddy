@@ -133,7 +133,10 @@ func (fsrv *FileServer) serveBrowse(fileSystem fs.FS, root, dirPath string, w ht
 		return caddyhttp.Error(http.StatusInternalServerError, err)
 	}
 
-	w.Header().Add("Vary", "Accept, Accept-Encoding")
+	// the listing's sort and order fall back to cookies when the query
+	// string does not set them, so caches must not reuse a listing
+	// across requests with different cookies
+	w.Header().Add("Vary", "Accept, Accept-Encoding, Cookie")
 
 	// speed up browser/client experience and caching by supporting If-Modified-Since
 	if ifModSinceStr := r.Header.Get("If-Modified-Since"); ifModSinceStr != "" {
